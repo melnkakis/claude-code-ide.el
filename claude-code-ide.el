@@ -88,6 +88,7 @@
 (declare-function vterm-send-string "vterm" (string))
 (declare-function vterm-send-escape "vterm" ())
 (declare-function vterm-send-return "vterm" ())
+(declare-function vterm-copy-mode "vterm" (&optional arg))
 (declare-function vterm--window-adjust-process-window-size "vterm" (&optional frame))
 
 ;; External function declarations for eat
@@ -95,6 +96,8 @@
 (declare-function eat-exec "eat" (buffer name command startfile &rest switches))
 (declare-function eat-term-send-string "eat" (terminal string))
 (declare-function eat-term-display-cursor "eat" (terminal))
+(declare-function eat-emacs-mode "eat" ())
+(declare-function eat-semi-char-mode "eat" ())
 (declare-function eat--adjust-process-window-size "eat" (process windows))
 
 ;; External function declarations for ghostel
@@ -627,6 +630,107 @@ This function binds:
     (local-set-key (kbd "C-c C-x") #'claude-code-ide-clear-selection))
    (t
     (error "Unknown terminal backend: %s" claude-code-ide-terminal-backend))))
+
+;;; Terminal Scroll Keys
+
+(defconst claude-code-ide--typing-commands
+  '(self-insert-command newline delete-backward-char yank)
+  "Commands that, run while scrolling, go back to typing instead.
+In scroll mode the buffer is read-only, so these would only signal an
+error; the key that ran them is sent to Claude Code instead.")
+
+(defun claude-code-ide--when-scrolling (command)
+  "Return COMMAND if the current terminal is in its scroll mode."
+  (and (claude-code-ide--terminal-scroll-mode-active-p) command))
+
+(defvar claude-code-ide-scroll-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "<prior>") #'claude-code-ide-scroll-down)
+    (define-key map (kbd "<next>") #'claude-code-ide-scroll-up)
+    (dolist (command claude-code-ide--typing-commands)
+      (define-key map (vector 'remap command)
+                  '(menu-item "" claude-code-ide-resume-typing
+                              :filter claude-code-ide--when-scrolling)))
+    map)
+  "Keymap of the scroll keys in vterm and eat Claude Code buffers.
+These backends send most keys to Claude Code, so the keys here are
+looked up before the terminal's own keymaps.  Bind other keys to
+`claude-code-ide-scroll-up' and `claude-code-ide-scroll-down' here to
+scroll with them too, or bind a key to nil to send it to Claude Code.
+While the terminal is in its scroll mode, typing, \\`RET', \\`DEL' and
+yanking run `claude-code-ide-resume-typing'.")
+
+(defvar-local claude-code-ide--scroll-keys-enabled nil
+  "Non-nil if `claude-code-ide-scroll-map' is active in this buffer.")
+
+(defvar claude-code-ide--scroll-keys-emulation-alist
+  `((claude-code-ide--scroll-keys-enabled . ,claude-code-ide-scroll-map))
+  "Entry of `emulation-mode-map-alists' for the scroll keys.
+Emulation keymaps take precedence over minor mode keymaps, which the
+scroll keys need: eat's semi-char mode map sends nearly every key to
+the terminal.")
+
+(defun claude-code-ide--setup-scroll-keys ()
+  "Enable `claude-code-ide-scroll-map' in the current Claude Code buffer.
+Only for the vterm and eat backends: ghostel lets Emacs scroll its
+buffer already.  Not with `claude-code-ide-no-flicker', whose
+fullscreen renderer leaves no conversation in the buffer to scroll."
+  (when (and (memq claude-code-ide-terminal-backend '(vterm eat))
+             (not claude-code-ide-no-flicker))
+    (setq claude-code-ide--scroll-keys-enabled t)
+    ;; Appended, so packages such as evil, which also use emulation
+    ;; keymaps, keep their own bindings for these keys
+    (add-to-list 'emulation-mode-map-alists
+                 'claude-code-ide--scroll-keys-emulation-alist t)))
+
+(defun claude-code-ide--enter-terminal-scroll-mode ()
+  "Switch the current terminal to the mode in which Emacs keys work."
+  (unless (claude-code-ide--terminal-scroll-mode-active-p)
+    (pcase claude-code-ide-terminal-backend
+      ('vterm (vterm-copy-mode 1))
+      ('eat (eat-emacs-mode)))))
+
+(defun claude-code-ide--leave-terminal-scroll-mode ()
+  "Switch the current terminal back to sending keys to Claude Code."
+  (when (claude-code-ide--terminal-scroll-mode-active-p)
+    (pcase claude-code-ide-terminal-backend
+      ('vterm (vterm-copy-mode -1))
+      ('eat
+       (eat-semi-char-mode)
+       (goto-char (eat-term-display-cursor eat-terminal))))))
+
+(defun claude-code-ide-resume-typing ()
+  "Go back to typing into Claude Code, and send it the key just pressed.
+Leaves `vterm-copy-mode' or eat's Emacs mode, so a key typed while
+scrolling reaches the prompt instead of the read-only buffer."
+  (interactive)
+  (claude-code-ide--leave-terminal-scroll-mode)
+  (setq unread-command-events
+        (append (listify-key-sequence (this-command-keys-vector))
+                unread-command-events)))
+
+(defun claude-code-ide-scroll-up (&optional arg)
+  "Scroll the Claude Code terminal forward, toward newer output.
+Switch the terminal to `vterm-copy-mode' or eat's Emacs mode first,
+then scroll as `scroll-up-command' does with ARG.  Typing goes back to
+the prompt (see `claude-code-ide-resume-typing')."
+  (interactive "^P")
+  (claude-code-ide--enter-terminal-scroll-mode)
+  (scroll-up-command arg))
+
+(defun claude-code-ide-scroll-down (&optional arg)
+  "Scroll the Claude Code terminal back, toward older output.
+Switch the terminal to `vterm-copy-mode' or eat's Emacs mode first,
+then scroll as `scroll-down-command' does with ARG.  Typing goes back
+to the prompt (see `claude-code-ide-resume-typing')."
+  (interactive "^P")
+  (claude-code-ide--enter-terminal-scroll-mode)
+  (scroll-down-command arg))
+
+;; Lets `scroll-preserve-screen-position' treat repeated presses as one
+;; scroll, as it does for the commands these replace
+(put 'claude-code-ide-scroll-up 'scroll-command t)
+(put 'claude-code-ide-scroll-down 'scroll-command t)
 
 ;;; Terminal Reflow Glitch Prevention
 ;;
@@ -1534,6 +1638,7 @@ This function handles:
                         nil t)
               ;; Set up terminal keybindings
               (claude-code-ide--setup-terminal-keybindings)
+              (claude-code-ide--setup-scroll-keys)
               ;; Add terminal-specific exit hooks
               (cond
                ((eq claude-code-ide-terminal-backend 'vterm)

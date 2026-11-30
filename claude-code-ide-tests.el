@@ -3374,6 +3374,121 @@ RESULT is the list `claude-code-ide-mcp-imenu-list-symbols' returns."
       (should (eq #'claude-code-ide-send-escape
                   (lookup-key (current-local-map) (kbd "C-<escape>")))))))
 
+;;; Terminal scroll keys
+
+(ert-deftest claude-code-ide-test-scroll-keys-override-terminal-keymap ()
+  "Page Up and Page Down scroll instead of reaching the terminal."
+  (let ((terminal-map (make-sparse-keymap))
+        (emulation-mode-map-alists emulation-mode-map-alists)
+        (claude-code-ide-no-flicker nil))
+    (define-key terminal-map (kbd "<prior>") #'ignore)
+    (define-key terminal-map (kbd "<next>") #'ignore)
+    (define-key terminal-map (kbd "C-v") #'ignore)
+    (let ((minor-mode-map-alist (cons (cons t terminal-map) minor-mode-map-alist)))
+      (dolist (backend '(vterm eat))
+        (with-temp-buffer
+          (let ((claude-code-ide-terminal-backend backend))
+            (claude-code-ide--setup-scroll-keys))
+          (should (eq (key-binding (kbd "<prior>")) #'claude-code-ide-scroll-down))
+          (should (eq (key-binding (kbd "<next>")) #'claude-code-ide-scroll-up))
+          ;; Other keys, such as C-v for pasting an image, reach Claude Code
+          (should (eq (key-binding (kbd "C-v")) #'ignore))))
+      ;; Buffers without a Claude Code session keep the terminal's keys
+      (with-temp-buffer
+        (should (eq (key-binding (kbd "<prior>")) #'ignore))))))
+
+(ert-deftest claude-code-ide-test-scroll-keys-follow-scroll-map ()
+  "Keys bound in `claude-code-ide-scroll-map' take effect."
+  (let ((emulation-mode-map-alists emulation-mode-map-alists)
+        (claude-code-ide-terminal-backend 'eat)
+        (claude-code-ide-no-flicker nil))
+    (unwind-protect
+        (with-temp-buffer
+          (claude-code-ide--setup-scroll-keys)
+          (define-key claude-code-ide-scroll-map (kbd "<f9>")
+                      #'claude-code-ide-scroll-up)
+          (should (eq (key-binding (kbd "<f9>")) #'claude-code-ide-scroll-up)))
+      (define-key claude-code-ide-scroll-map (kbd "<f9>") nil))))
+
+(ert-deftest claude-code-ide-test-scroll-keys-not-enabled ()
+  "No scroll keys for ghostel or for the fullscreen renderer."
+  (let ((emulation-mode-map-alists emulation-mode-map-alists))
+    (with-temp-buffer
+      (let ((claude-code-ide-terminal-backend 'ghostel)
+            (claude-code-ide-no-flicker nil))
+        (claude-code-ide--setup-scroll-keys))
+      (should-not claude-code-ide--scroll-keys-enabled))
+    (with-temp-buffer
+      (let ((claude-code-ide-terminal-backend 'eat)
+            (claude-code-ide-no-flicker t))
+        (claude-code-ide--setup-scroll-keys))
+      (should-not claude-code-ide--scroll-keys-enabled))))
+
+(ert-deftest claude-code-ide-test-scroll-commands-enter-scroll-mode ()
+  "Scrolling switches the terminal to its scroll mode once, then scrolls."
+  (pcase-dolist (`(,backend ,mode-fn ,set-typing ,set-scrolling)
+                 `((eat eat-emacs-mode
+                        ,(lambda () (setq-local eat--semi-char-mode t))
+                        ,(lambda () (setq-local eat--semi-char-mode nil)))
+                   (vterm vterm-copy-mode
+                          ,(lambda () (setq-local vterm-copy-mode nil))
+                          ,(lambda () (setq-local vterm-copy-mode t)))))
+    (let ((claude-code-ide-terminal-backend backend)
+          (entered 0)
+          (scrolls '()))
+      (with-temp-buffer
+        (funcall set-typing)
+        (cl-letf (((symbol-function mode-fn)
+                   (lambda (&rest _) (cl-incf entered) (funcall set-scrolling)))
+                  ((symbol-function 'scroll-up-command)
+                   (lambda (&optional arg) (push (cons 'up arg) scrolls)))
+                  ((symbol-function 'scroll-down-command)
+                   (lambda (&optional arg) (push (cons 'down arg) scrolls))))
+          (claude-code-ide-scroll-down)
+          (claude-code-ide-scroll-down 3)
+          (claude-code-ide-scroll-up)
+          ;; Only the first press switches modes
+          (should (= entered 1))
+          (should (equal (reverse scrolls) '((down) (down . 3) (up)))))))))
+
+(ert-deftest claude-code-ide-test-typing-while-scrolling-resumes-typing ()
+  "Typing keys go back to the prompt only while the terminal scrolls."
+  (let ((emulation-mode-map-alists emulation-mode-map-alists)
+        (claude-code-ide-terminal-backend 'eat)
+        (claude-code-ide-no-flicker nil))
+    (with-temp-buffer
+      (claude-code-ide--setup-scroll-keys)
+      ;; Scroll mode: typing keys resume typing
+      (setq-local eat--semi-char-mode nil)
+      (dolist (key '("a" "RET" "DEL" "C-y"))
+        (should (eq (key-binding (kbd key)) #'claude-code-ide-resume-typing)))
+      ;; Other Emacs keys keep working while scrolling
+      (should (eq (key-binding (kbd "C-v")) #'scroll-up-command))
+      ;; Typing mode: the keys are left alone
+      (setq-local eat--semi-char-mode t)
+      (should (eq (key-binding (kbd "a")) #'self-insert-command)))))
+
+(ert-deftest claude-code-ide-test-resume-typing-resends-key ()
+  "Resuming leaves scroll mode, moves to the cursor and replays the key."
+  (let ((claude-code-ide-terminal-backend 'eat)
+        (unread-command-events nil)
+        (left nil))
+    (with-temp-buffer
+      (insert "older output\nprompt")
+      (goto-char (point-min))
+      (setq-local eat--semi-char-mode nil)
+      (setq-local eat-terminal 'terminal)
+      (cl-letf (((symbol-function 'eat-semi-char-mode)
+                 (lambda () (setq left t) (setq-local eat--semi-char-mode t)))
+                ((symbol-function 'eat-term-display-cursor)
+                 (lambda (_terminal) (point-max)))
+                ((symbol-function 'this-command-keys-vector)
+                 (lambda () [?a])))
+        (claude-code-ide-resume-typing))
+      (should left)
+      (should (= (point) (point-max)))
+      (should (equal unread-command-events '(?a))))))
+
 (ert-deftest claude-code-ide-test-clear-selection-command ()
   "The command clears the resolved instance and refuses a disconnected one."
   (claude-code-ide-tests--clear-processes)

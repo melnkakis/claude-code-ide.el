@@ -352,8 +352,24 @@ Claude Code IDE adds custom keybindings to the terminal for easier interaction:
 | =M-RET=      | =claude-code-ide-insert-newline=  | Insert a newline in the prompt              |
 | =C-<escape>= | =claude-code-ide-send-escape=     | Send escape key to cancel operations        |
 | =C-c C-x=    | =claude-code-ide-clear-selection= | Drop the file/selection shown in the prompt |
+| =<prior>=    | =claude-code-ide-scroll-down=     | Scroll back through the conversation        |
+| =<next>=     | =claude-code-ide-scroll-up=       | Scroll forward through the conversation     |
 
 These keybindings are automatically set up for =vterm=, =eat=, and =ghostel= backends and only apply within Claude Code terminal buffers.
+
+**** Scrolling Through the Conversation
+
+With the =vterm= and =eat= backends, a Claude Code buffer sends most keys to Claude Code, so the usual Emacs keys do not scroll it. =<prior>= and =<next>= (Page Up and Page Down) switch the terminal to the mode in which Emacs keys work (=vterm-copy-mode=, or eat's Emacs mode) and then scroll, so isearch and the other movement keys work there too. To go back to the prompt, just type: the key goes to Claude Code, and so do =RET=, =DEL= and =C-y=. =C-c C-t= (=vterm=) or =C-c C-j= (=eat=) go back without sending a key.
+
+The keys live in =claude-code-ide-scroll-map=. =C-v= stays with Claude Code, which uses it to paste an image; to scroll with other keys, bind them there:
+
+#+begin_src emacs-lisp
+(with-eval-after-load 'claude-code-ide
+  (define-key claude-code-ide-scroll-map (kbd "C-c v") #'claude-code-ide-scroll-up)
+  (define-key claude-code-ide-scroll-map (kbd "C-c V") #'claude-code-ide-scroll-down))
+#+end_src
+
+The =ghostel= backend lets Emacs scroll its buffer already, so the keys are not set up there, nor with =claude-code-ide-no-flicker=, whose fullscreen renderer leaves no conversation in the buffer to scroll.
 
 **** C-g Opening an External Editor (ghostel)
 
